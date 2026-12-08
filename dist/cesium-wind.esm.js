@@ -1,7 +1,7 @@
 /*!
  * author: joe <qj5657@gmail.com>
- * cesium-wind 1.0.5
- * build-time: 2026-12-8 16:56
+ * cesium-wind 1.0.6
+ * build-time: 2026-12-8 17:5
  * LICENSE: MIT
  * (c) 2020-2026 https://github.com/QJvic/cesium-wind
  */
