@@ -1,7 +1,7 @@
 /*!
  * author: joe <qj5657@gmail.com>
  * cesium-wind 1.0.5
- * build-time: 2026-4-28 17:27
+ * build-time: 2026-12-8 16:56
  * LICENSE: MIT
  * (c) 2020-2026 https://github.com/QJvic/cesium-wind
  */
@@ -286,8 +286,7 @@ class Field {
    * calculate vector value range
    */
   calculateRange() {
-    if (!this.grid || !this.grid[0])
-      return;
+    if (!this.grid || !this.grid[0]) return;
     const rows = this.grid.length;
     const cols = this.grid[0].length;
     let min;
@@ -378,8 +377,7 @@ class Field {
     } else if (this.contains(lon, lat)) {
       flag = true;
     }
-    if (!flag)
-      return null;
+    if (!flag) return null;
     const indexes = this.getDecimalIndexes(lon, lat);
     const ii = Math.floor(indexes[0]);
     const jj = Math.floor(indexes[1]);
@@ -400,8 +398,7 @@ class Field {
     } else if (this.contains(lon, lat)) {
       flag = true;
     }
-    if (!flag)
-      return null;
+    if (!flag) return null;
     const [i, j] = this.getDecimalIndexes(lon, lat);
     return this.interpolatePoint(i, j);
   }
@@ -874,6 +871,46 @@ class WindCore {
   }
 }
 
+// In the 2D geographic projection the poles are mapped onto the top and
+// bottom edges of the map. Advecting a particle along a parallel there draws
+// a long horizontal line across the whole map, so the degenerate polar row is
+// kept out of the layer.
+const SCENE_2D_POLAR_LIMIT = 89.9;
+
+const patchedFields = new WeakSet();
+
+function patchFieldRandomize(field) {
+  if (!field || patchedFields.has(field)) {
+    return;
+  }
+  patchedFields.add(field);
+
+  // `Field.randomize` falls back to using the canvas pixel coordinates as
+  // grid indexes when `unproject` returns null, which produces out-of-range
+  // longitudes/latitudes. In 2D `unproject` legitimately returns null for
+  // pixels outside the map, so retry a few times and then fall back to a
+  // random cell inside the field instead.
+  field.randomize = function randomize(o = {}, width, height, unproject) {
+    const maxAttempts = 8;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const i = (Math.random() * (width || field.cols)) | 0;
+      const j = (Math.random() * (height || field.rows)) | 0;
+      const coords = typeof unproject === "function" ? unproject([i, j]) : null;
+      if (coords) {
+        o.x = coords[0];
+        o.y = coords[1];
+        return o;
+      }
+    }
+
+    const i = (Math.random() * field.cols) | 0;
+    const j = (Math.random() * field.rows) | 0;
+    o.x = field.longitudeAtX(i);
+    o.y = field.latitudeAtY(j);
+    return o;
+  };
+}
+
 class CesiumWind {
   constructor(data, options = {}) {
     this.canvas = null;
@@ -937,6 +974,8 @@ class CesiumWind {
     } else {
       console.error("Illegal data");
     }
+
+    patchFieldRandomize(this.field);
 
     if (this.viewer && this.canvas && this.field) {
       this.clearParticleTrails();
@@ -1097,6 +1136,14 @@ class CesiumWind {
       };
 
       wind.drawCoordsParticle = (particle, min, max) => {
+        if (this.isSeamCrossing(particle.x, particle.xt)) {
+          // The geographic projection is discontinuous at the antimeridian,
+          // so the two ends of this segment would be drawn on opposite sides
+          // of the map. Move the particle to the other edge without drawing.
+          particle.x = particle.xt;
+          particle.y = particle.yt;
+          return;
+        }
         this.recordParticleTrail(wind, particle, min, max);
         return hooks.drawCoordsParticle.call(wind, particle, min, max);
       };
@@ -1257,7 +1304,10 @@ class CesiumWind {
 
     this._particleTrails.forEach((trail) => {
       trail.forEach((segment) => {
-        if (!this.intersectsCoordinate(segment.target)) {
+        if (
+          !this.intersectsCoordinate(segment.target) ||
+          this.isSeamCrossing(segment.source[0], segment.target[0])
+        ) {
           return;
         }
 
@@ -1335,6 +1385,19 @@ class CesiumWind {
     );
   }
 
+  isSeamCrossing(sourceLon, targetLon) {
+    const scene = this.viewer && this.viewer.scene;
+    if (!scene || scene.mode !== Cesium__namespace.SceneMode.SCENE2D) {
+      return false;
+    }
+    if (!Number.isFinite(sourceLon) || !Number.isFinite(targetLon)) {
+      return false;
+    }
+
+    const seamIndex = (lon) => Math.floor((lon + 180) / 360);
+    return seamIndex(sourceLon) !== seamIndex(targetLon);
+  }
+
   project(coordinate) {
     const position = Cesium__namespace.Cartesian3.fromDegrees(
       coordinate[0],
@@ -1353,17 +1416,22 @@ class CesiumWind {
 
   unproject(pixel) {
     const viewer = this.viewer;
+    const scene = viewer.scene;
     const pick = new Cesium__namespace.Cartesian2(pixel[0], pixel[1]);
-    const cartesian = viewer.scene.globe.pick(
-      viewer.camera.getPickRay(pick),
-      viewer.scene
-    );
+    let cartesian;
+    if (scene.mode === Cesium__namespace.SceneMode.SCENE3D) {
+      cartesian = scene.globe.pick(viewer.camera.getPickRay(pick), scene);
+    } else {
+      // `globe.pick` does not support the 2D map projection; `pickEllipsoid`
+      // has a dedicated 2D path and returns null outside the map.
+      cartesian = viewer.camera.pickEllipsoid(pick, scene.globe.ellipsoid);
+    }
 
     if (!cartesian) {
       return null;
     }
 
-    const ellipsoid = viewer.scene.globe.ellipsoid;
+    const ellipsoid = scene.globe.ellipsoid;
     const cartographic = ellipsoid.cartesianToCartographic(cartesian);
     const lat = Cesium__namespace.Math.toDegrees(cartographic.latitude);
     const lng = Cesium__namespace.Math.toDegrees(cartographic.longitude);
@@ -1371,9 +1439,41 @@ class CesiumWind {
   }
 
   intersectsCoordinate(coordinate) {
+    const scene = this.viewer && this.viewer.scene;
+    if (!scene || !coordinate) {
+      return false;
+    }
+
+    if (
+      scene.mode === Cesium__namespace.SceneMode.SCENE2D &&
+      Math.abs(coordinate[1]) >= SCENE_2D_POLAR_LIMIT
+    ) {
+      return false;
+    }
+
+    if (scene.mode !== Cesium__namespace.SceneMode.SCENE3D) {
+      // In 2D and Columbus view `camera.position` is a projected map
+      // coordinate, so the ellipsoidal occluder cannot be used. Check the
+      // projected position against the canvas instead.
+      const pixel = this.project(coordinate);
+      if (!pixel) {
+        return false;
+      }
+      const canvas = this.canvas || scene.canvas;
+      return (
+        pixel[0] >= 0 &&
+        pixel[0] <= canvas.width &&
+        pixel[1] >= 0 &&
+        pixel[1] <= canvas.height
+      );
+    }
+
     const ellipsoid = Cesium__namespace.Ellipsoid.WGS84;
     const camera = this.viewer.camera;
-    const occluder = new Cesium__namespace.EllipsoidalOccluder(ellipsoid, camera.position);
+    const occluder = new Cesium__namespace.EllipsoidalOccluder(
+      ellipsoid,
+      camera.positionWC || camera.position
+    );
     const point = Cesium__namespace.Cartesian3.fromDegrees(coordinate[0], coordinate[1]);
     return occluder.isPointVisible(point);
   }
